@@ -7,7 +7,7 @@
  */
 
 const EXTENSION_ID = 'regex-group-manager';
-const VERSION = 3;
+const VERSION = 4;
 const CATEGORIES = ['global', 'preset', 'local'];
 const CATEGORY_TITLES = {
     global: ['全局正则脚本', '全局正则'],
@@ -25,6 +25,11 @@ const runtime = {
     observer: null,
     refreshTimer: null,
     refreshing: false,
+    rowGuards: new Map(),
+    hostGuards: new Map(),
+    presetSelect: null,
+    presetChangeHandler: null,
+    documentDragGuard: null,
 };
 
 function log(...args) { console.info(`[${EXTENSION_ID}]`, ...args); }
@@ -60,13 +65,36 @@ function hash(text) {
     return (value >>> 0).toString(16);
 }
 
+function defaultCategoryState(collapsed = true) {
+    return { collapsed, groups: [], assignments: {} };
+}
+
 function defaultState() {
     return {
         version: VERSION,
         collapsed: { global: true, preset: true, local: true },
         groups: { global: [], preset: [], local: [] },
         assignments: {},
+        presetStates: {},
     };
+}
+
+function normalizeCategoryState(raw, collapsed = true) {
+    const value = defaultCategoryState(collapsed);
+    if (!raw || typeof raw !== 'object') return value;
+    value.collapsed = raw.collapsed === undefined ? collapsed : Boolean(raw.collapsed);
+    value.groups = Array.isArray(raw.groups)
+        ? raw.groups
+            .filter(group => group && typeof group.id === 'string' && typeof group.name === 'string')
+            .map(group => ({
+                id: group.id,
+                name: group.name,
+                collapsed: Boolean(group.collapsed),
+                order: Array.isArray(group.order) ? group.order.filter(item => typeof item === 'string') : [],
+            }))
+        : [];
+    value.assignments = raw.assignments && typeof raw.assignments === 'object' ? raw.assignments : {};
+    return value;
 }
 
 function normalizeState(raw) {
@@ -75,21 +103,95 @@ function normalizeState(raw) {
     state.collapsed = { ...state.collapsed, ...(raw.collapsed || {}) };
     state.assignments = raw.assignments && typeof raw.assignments === 'object' ? raw.assignments : {};
     for (const category of CATEGORIES) {
-        state.groups[category] = Array.isArray(raw.groups?.[category])
-            ? raw.groups[category]
-                .filter(group => group && typeof group.id === 'string' && typeof group.name === 'string')
-                .map(group => ({ id: group.id, name: group.name, collapsed: Boolean(group.collapsed) }))
-            : [];
+        const categoryState = normalizeCategoryState({
+            collapsed: state.collapsed[category],
+            groups: raw.groups?.[category],
+        }, Boolean(state.collapsed[category]));
+        state.collapsed[category] = categoryState.collapsed;
+        state.groups[category] = categoryState.groups;
+    }
+    if (raw.presetStates && typeof raw.presetStates === 'object') {
+        for (const [key, value] of Object.entries(raw.presetStates)) {
+            if (!key || !value || typeof value !== 'object') continue;
+            state.presetStates[key] = normalizeCategoryState(value, true);
+        }
     }
     return state;
 }
 
-function readState() { return normalizeState(extensionSettings()?.state); }
+function currentPresetScopeKey() {
+    const select = document.getElementById('regex_presets');
+    if (!select) return null;
+    const value = String(select.value || '').trim();
+    const option = select.selectedOptions?.[0];
+    const name = textOf(option);
+    if (value) return `id:${value}|name:${name}`;
+    return name ? `name:${name}` : 'none';
+}
+
+function activatePresetState(state) {
+    const key = currentPresetScopeKey();
+    state._presetScopeKey = key;
+    if (!key) return state;
+
+    const legacyAssignments = Object.fromEntries(
+        Object.entries(state.assignments).filter(([, assignment]) => assignment?.category === 'preset'),
+    );
+    let presetState = state.presetStates[key];
+    if (!presetState) {
+        const hasLegacyPresetState = Object.keys(state.presetStates).length === 0
+            && (state.groups.preset.length > 0 || Object.keys(legacyAssignments).length > 0);
+        presetState = hasLegacyPresetState
+            ? normalizeCategoryState({
+                collapsed: state.collapsed.preset,
+                groups: state.groups.preset,
+                assignments: legacyAssignments,
+            }, true)
+            : defaultCategoryState(true);
+        state.presetStates[key] = presetState;
+        state._migrateLegacyPreset = hasLegacyPresetState;
+    }
+
+    state.collapsed.preset = presetState.collapsed;
+    state.groups.preset = presetState.groups;
+    state.assignments = {
+        ...Object.fromEntries(Object.entries(state.assignments).filter(([, assignment]) => assignment?.category !== 'preset')),
+        ...presetState.assignments,
+    };
+    return state;
+}
+
+function readState() {
+    const state = activatePresetState(normalizeState(extensionSettings()?.state));
+    if (state._migrateLegacyPreset) {
+        delete state._migrateLegacyPreset;
+        writeState(state);
+    }
+    return state;
+}
 
 function writeState(state) {
     const settings = extensionSettings();
     if (!settings) return;
-    settings.state = normalizeState(state);
+
+    const normalized = normalizeState(state);
+    const key = state._presetScopeKey || currentPresetScopeKey();
+    if (key) {
+        const presetAssignments = Object.fromEntries(
+            Object.entries(state.assignments || {}).filter(([, assignment]) => assignment?.category === 'preset'),
+        );
+        normalized.presetStates[key] = normalizeCategoryState({
+            collapsed: state.collapsed.preset,
+            groups: state.groups.preset,
+            assignments: presetAssignments,
+        }, true);
+        normalized.groups.preset = [];
+        normalized.collapsed.preset = true;
+        normalized.assignments = Object.fromEntries(
+            Object.entries(state.assignments || {}).filter(([, assignment]) => assignment?.category !== 'preset'),
+        );
+    }
+    settings.state = normalized;
     saveSettings();
 }
 
@@ -310,12 +412,14 @@ function ensureStyles() {
       .rgs-group-collapsed > .rgs-group-items { display:none; }
       .rgs-row-tools { display:inline-flex; align-items:center; gap:.15rem; margin-right:.3rem; }
       .rgs-row-tools select { max-width:9rem; min-width:4rem; font-size:.85em; }
+      .rgs-managed-list [data-rgs-native-row="true"] { touch-action:pan-y; }
+      .rgs-row-tools .rgs-button { min-width:1.8rem; padding:.12rem .28rem; }
       .rgs-empty { opacity:.65; padding:.35rem; font-size:.9em; }
     `;
     document.head.appendChild(style);
 }
 
-function addRowTools(row, category, key, groups, state, assignment = state.assignments[key]) {
+function addRowTools(row, category, key, groups, state, assignment = state.assignments[key], groupEntries = null) {
     let tools = row.querySelector(':scope > .rgs-row-tools');
     if (!tools) {
         tools = document.createElement('span');
@@ -338,17 +442,166 @@ function addRowTools(row, category, key, groups, state, assignment = state.assig
     }
     select.value = assignment?.groupId || '';
     select.addEventListener('change', () => {
-        if (select.value) state.assignments[key] = { category, groupId: select.value };
-        else delete state.assignments[key];
+        for (const group of groups) group.order = (group.order || []).filter(entryKey => entryKey !== key);
+        if (select.value) {
+            state.assignments[key] = { category, groupId: select.value };
+            const targetGroup = groups.find(group => group.id === select.value);
+            if (targetGroup) targetGroup.order = [...(targetGroup.order || []), key];
+        } else {
+            delete state.assignments[key];
+        }
         writeState(state);
         scheduleRefresh();
     });
     tools.appendChild(select);
+    protectNativeRowDrag(row);
+    const assignedGroup = groups.find(group => group.id === assignment?.groupId);
+    if (assignedGroup && groupEntries) {
+        tools.appendChild(createButton('↑', '在文件夹内上移', () => moveEntryInGroup(assignedGroup, groupEntries, key, -1, state)));
+        tools.appendChild(createButton('↓', '在文件夹内下移', () => moveEntryInGroup(assignedGroup, groupEntries, key, 1, state)));
+    }
 }
 
 function allEnabled(rows) {
     const states = rows.map(row => readEnabled(getNativeToggle(row))).filter(value => value !== null);
     return states.length > 0 && states.every(Boolean);
+}
+
+function sortGroupEntries(group, entries) {
+    const order = Array.isArray(group.order) ? group.order : [];
+    if (!order.length) return entries;
+    const ranks = new Map(order.map((key, index) => [key, index]));
+    return [...entries].sort((left, right) => {
+        const leftRank = ranks.has(left[0]) ? ranks.get(left[0]) : Number.MAX_SAFE_INTEGER;
+        const rightRank = ranks.has(right[0]) ? ranks.get(right[0]) : Number.MAX_SAFE_INTEGER;
+        return leftRank - rightRank;
+    });
+}
+
+function moveEntryInGroup(group, entries, key, delta, state) {
+    const keys = entries.map(([entryKey]) => entryKey);
+    const index = keys.indexOf(key);
+    const nextIndex = index + delta;
+    if (index < 0 || nextIndex < 0 || nextIndex >= keys.length) return;
+    [keys[index], keys[nextIndex]] = [keys[nextIndex], keys[index]];
+    group.order = keys;
+    writeState(state);
+    scheduleRefresh();
+}
+
+function isBlockedNativeDragTarget(target) {
+    return target instanceof Element && Boolean(target.closest(
+        '[draggable="true"],.drag-handle,.regex_script_drag,.regex_script_sort,.regex_script_move,'
+        + '[class*="drag"],[class*="sort"],[class*="handle"]',
+    ));
+}
+
+function protectNativeRowDrag(row) {
+    if (row.dataset.rgsDragGuard === 'true') return;
+    const draggableState = {
+        row: row.getAttribute('draggable'),
+        children: [...row.querySelectorAll('[draggable]')].map(node => ({ node, value: node.getAttribute('draggable') })),
+    };
+    row.setAttribute('draggable', 'false');
+    row.querySelectorAll('[draggable="true"]').forEach(node => node.setAttribute('draggable', 'false'));
+
+    const isInteractive = target => target instanceof Element
+        && Boolean(target.closest('button,input,select,textarea,a,.rgs-row-tools'));
+    const guard = event => {
+        if (isBlockedNativeDragTarget(event.target)) {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation?.();
+            return;
+        }
+        if (isInteractive(event.target)) return;
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        if (event.type === 'dragstart' || event.type === 'drop') event.preventDefault();
+    };
+    for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'drop']) {
+        row.addEventListener(eventName, guard, true);
+    }
+    row.dataset.rgsDragGuard = 'true';
+    runtime.rowGuards.set(row, { guard, draggableState });
+}
+
+function installDocumentDragGuard() {
+    if (runtime.documentDragGuard) return;
+    runtime.documentDragGuard = event => {
+        const target = event.target instanceof Element ? event.target : null;
+        const row = target?.closest('.rgs-managed-list [data-rgs-native-row="true"]');
+        if (!row) return;
+        if (isBlockedNativeDragTarget(target)) {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation?.();
+            return;
+        }
+        const interactive = target.closest('button,input,select,textarea,a,.rgs-row-tools');
+        if (interactive) return;
+        if (event.type === 'dragstart' || event.type === 'drop') event.preventDefault();
+        event.stopPropagation();
+    };
+    for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'drop']) {
+        document.addEventListener(eventName, runtime.documentDragGuard, true);
+    }
+}
+
+function uninstallDocumentDragGuard() {
+    if (!runtime.documentDragGuard) return;
+    for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'drop']) {
+        document.removeEventListener(eventName, runtime.documentDragGuard, true);
+    }
+    runtime.documentDragGuard = null;
+}
+
+function protectManagedHost(host) {
+    if (host.dataset.rgsEventGuard === 'true') return;
+    const guard = event => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (!target || !target.closest('.rgs-managed-list')) return;
+        if (isBlockedNativeDragTarget(target)) {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation?.();
+            return;
+        }
+        const interactive = target.closest('button,input,select,textarea,a,.rgs-row-tools');
+        if (interactive) return;
+        if (event.type === 'drop' || event.type === 'dragover' || event.type === 'dragstart') event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+    };
+    for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'dragover', 'drop']) {
+        host.addEventListener(eventName, guard, true);
+    }
+    host.dataset.rgsEventGuard = 'true';
+    runtime.hostGuards.set(host, { guard });
+}
+
+function cleanupEventGuards() {
+    for (const [row, value] of runtime.rowGuards) {
+        for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'drop']) {
+            row.removeEventListener(eventName, value.guard, true);
+        }
+        if (value.draggableState?.row === null || value.draggableState?.row === undefined) row.removeAttribute('draggable');
+        else row.setAttribute('draggable', value.draggableState.row);
+        for (const child of value.draggableState?.children || []) {
+            if (!child.node.isConnected) continue;
+            if (child.value === null || child.value === undefined) child.node.removeAttribute('draggable');
+            else child.node.setAttribute('draggable', child.value);
+        }
+        delete row.dataset.rgsDragGuard;
+    }
+    for (const [host, value] of runtime.hostGuards) {
+        for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'dragover', 'drop']) {
+            host.removeEventListener(eventName, value.guard, true);
+        }
+        delete host.dataset.rgsEventGuard;
+    }
+    runtime.rowGuards.clear();
+    runtime.hostGuards.clear();
 }
 
 function renderSection(category, heading, state) {
@@ -363,6 +616,8 @@ function renderSection(category, heading, state) {
         host.dataset.category = category;
         sectionRoot.appendChild(host);
     }
+    protectManagedHost(host);
+    installDocumentDragGuard();
 
     const groups = state.groups[category] || [];
     const rowEntries = rows.map(row => ({ key: rowKey(row, category), row }));
@@ -389,7 +644,7 @@ function renderSection(category, heading, state) {
     if (migratedLegacyAssignment) writeState(state);
 
     const groupEntries = [
-        ...groups.map(group => [group, grouped.get(group.id) || []]),
+        ...groups.map(group => [group, sortGroupEntries(group, grouped.get(group.id) || [])]),
         [{ id: '', name: '未分组', collapsed: false }, ungrouped],
     ];
 
@@ -438,7 +693,7 @@ function renderSection(category, heading, state) {
         const items = document.createElement('div');
         items.className = 'rgs-group-items';
         for (const [key, row] of entries) {
-            addRowTools(row, category, key, groups, state, state.assignments[key]);
+            addRowTools(row, category, key, groups, state, state.assignments[key], entries);
             items.appendChild(row);
         }
         if (!entries.length) {
@@ -486,12 +741,27 @@ function ensureSectionControls(category, heading, state) {
     }));
 }
 
+function bindPresetSelection() {
+    const select = document.getElementById('regex_presets');
+    if (!select || runtime.presetSelect === select) return;
+    if (runtime.presetSelect && runtime.presetChangeHandler) {
+        runtime.presetSelect.removeEventListener('change', runtime.presetChangeHandler);
+    }
+    runtime.presetSelect = select;
+    runtime.presetChangeHandler = () => {
+        scheduleRefresh();
+        setTimeout(scheduleRefresh, 150);
+    };
+    select.addEventListener('change', runtime.presetChangeHandler);
+}
+
 function refresh() {
     runtime.refreshTimer = null;
     if (!document.body || runtime.refreshing) return;
     runtime.refreshing = true;
     try {
         ensureStyles();
+        bindPresetSelection();
         const state = readState();
         const found = new Map();
         for (const category of CATEGORIES) {
@@ -538,6 +808,9 @@ export function clean() {
     if (runtime.refreshTimer) clearTimeout(runtime.refreshTimer);
     runtime.refreshTimer = null;
 
+    cleanupEventGuards();
+    uninstallDocumentDragGuard();
+
     // 清理扩展时先把原生正则行移回宿主容器，避免 clean hook 删除用户的正则行。
     document.querySelectorAll('.rgs-managed-list').forEach(host => {
         const sectionRoot = host.parentElement;
@@ -551,6 +824,11 @@ export function clean() {
     document.querySelectorAll('.rgs-section-hidden').forEach(node => node.classList.remove('rgs-section-hidden'));
     document.querySelectorAll('[data-rgs-native-row="true"]').forEach(node => delete node.dataset.rgsNativeRow);
     document.getElementById('rgs-style-ready')?.remove();
+    if (runtime.presetSelect && runtime.presetChangeHandler) {
+        runtime.presetSelect.removeEventListener('change', runtime.presetChangeHandler);
+    }
+    runtime.presetSelect = null;
+    runtime.presetChangeHandler = null;
 }
 
 function init() {
