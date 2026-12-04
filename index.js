@@ -20,13 +20,22 @@ const SECTION_ROOT_IDS = {
     local: 'saved_scoped_scripts',
 };
 
+const HEADING_KEYS = {
+    global: 'ext_regex_global_scripts',
+    preset: 'ext_regex_preset_scripts',
+    local: 'ext_regex_scoped_scripts',
+};
+const DRAG_EVENTS = ['dragstart', 'dragover', 'drop'];
+const DRAG_GUARD_EVENTS = ['mousedown', 'pointerdown', 'touchstart', ...DRAG_EVENTS];
+const NATIVE_DRAG_HANDLE = '.drag-handle,.regex_script_drag,.regex_script_sort,.regex_script_move,[draggable="true"]';
+const INTERACTIVE_CONTROL = 'button,input,select,textarea,a,label,summary,[role="button"],[role="switch"],.menu_button';
+
 const runtime = {
     sections: new Map(),
     observer: null,
     refreshTimer: null,
     refreshing: false,
     rowGuards: new Map(),
-    hostGuards: new Map(),
     presetSelect: null,
     presetChangeHandler: null,
     documentDragGuard: null,
@@ -202,9 +211,11 @@ function matchesTitle(text, titles) {
 }
 
 function findHeading(category) {
+    const heading = document.querySelector(`[data-i18n="${HEADING_KEYS[category]}"]`);
+    if (heading) return heading;
     const titles = CATEGORY_TITLES[category];
     const candidates = [];
-    const nodes = document.querySelectorAll('h1,h2,h3,h4,h5,h6,legend,summary,div,span,label,p');
+    const nodes = document.querySelectorAll('h1,h2,h3,h4,h5,h6,legend,summary,strong,b,div,span,label,p');
     for (const node of nodes) {
         if (node.closest('.rgs-controls,.rgs-managed-list,.rgs-group')) continue;
         if (node.matches('button,[role="button"],.menu_button,[id^="open_"]')) continue;
@@ -489,123 +500,65 @@ function moveEntryInGroup(group, entries, key, delta, state) {
     scheduleRefresh();
 }
 
-function isBlockedNativeDragTarget(target) {
-    return target instanceof Element && Boolean(target.closest(
-        '[draggable="true"],.drag-handle,.regex_script_drag,.regex_script_sort,.regex_script_move,'
-        + '[class*="drag"],[class*="sort"],[class*="handle"]',
-    ));
-}
-
 function protectNativeRowDrag(row) {
-    if (row.dataset.rgsDragGuard === 'true') return;
-    const draggableState = {
-        row: row.getAttribute('draggable'),
-        children: [...row.querySelectorAll('[draggable]')].map(node => ({ node, value: node.getAttribute('draggable') })),
-    };
-    row.setAttribute('draggable', 'false');
-    row.querySelectorAll('[draggable="true"]').forEach(node => node.setAttribute('draggable', 'false'));
-
-    const isInteractive = target => target instanceof Element
-        && Boolean(target.closest('button,input,select,textarea,a,.rgs-row-tools'));
-    const guard = event => {
-        if (isBlockedNativeDragTarget(event.target)) {
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation?.();
-            return;
-        }
-        if (isInteractive(event.target)) return;
-        event.stopPropagation();
-        event.stopImmediatePropagation?.();
-        if (event.type === 'dragstart' || event.type === 'drop') event.preventDefault();
-    };
-    for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'drop']) {
-        row.addEventListener(eventName, guard, true);
-    }
-    row.dataset.rgsDragGuard = 'true';
-    runtime.rowGuards.set(row, { guard, draggableState });
+    if (runtime.rowGuards.has(row)) return;
+    const descendants = [...row.querySelectorAll('[draggable="true"]')];
+    const draggableState = [row, ...descendants].map(node => ({ node, value: node.getAttribute('draggable') }));
+    for (const { node } of draggableState) node.setAttribute('draggable', 'false');
+    runtime.rowGuards.set(row, draggableState);
 }
 
 function installDocumentDragGuard() {
     if (runtime.documentDragGuard) return;
     runtime.documentDragGuard = event => {
         const target = event.target instanceof Element ? event.target : null;
-        const row = target?.closest('.rgs-managed-list [data-rgs-native-row="true"]');
-        if (!row) return;
-        if (isBlockedNativeDragTarget(target)) {
+        const host = target?.closest('.rgs-managed-list');
+        if (!host) return;
+
+        // The host saves only direct children after a sort; our nested rows must never reach it.
+        if (DRAG_EVENTS.includes(event.type)) {
             event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation?.();
+            event.stopImmediatePropagation();
             return;
         }
-        const interactive = target.closest('button,input,select,textarea,a,.rgs-row-tools');
-        if (interactive) return;
-        if (event.type === 'dragstart' || event.type === 'drop') event.preventDefault();
-        event.stopPropagation();
+
+        const handle = target.closest(NATIVE_DRAG_HANDLE);
+        const isNativeHandle = handle && host.contains(handle) && !handle.closest('.rgs-row-tools');
+        const control = target.closest(INTERACTIVE_CONTROL);
+        if (!isNativeHandle && control && host.contains(control)) return;
+
+        // Block the host's gesture listeners without canceling browser taps or scrolling.
+        event.stopImmediatePropagation();
     };
-    for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'drop']) {
+    for (const eventName of DRAG_GUARD_EVENTS) {
         document.addEventListener(eventName, runtime.documentDragGuard, true);
     }
 }
 
 function uninstallDocumentDragGuard() {
     if (!runtime.documentDragGuard) return;
-    for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'drop']) {
+    for (const eventName of DRAG_GUARD_EVENTS) {
         document.removeEventListener(eventName, runtime.documentDragGuard, true);
     }
     runtime.documentDragGuard = null;
 }
 
-function protectManagedHost(host) {
-    if (host.dataset.rgsEventGuard === 'true') return;
-    const guard = event => {
-        const target = event.target instanceof Element ? event.target : null;
-        if (!target || !target.closest('.rgs-managed-list')) return;
-        if (isBlockedNativeDragTarget(target)) {
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation?.();
-            return;
-        }
-        const interactive = target.closest('button,input,select,textarea,a,.rgs-row-tools');
-        if (interactive) return;
-        if (event.type === 'drop' || event.type === 'dragover' || event.type === 'dragstart') event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation?.();
-    };
-    for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'dragover', 'drop']) {
-        host.addEventListener(eventName, guard, true);
-    }
-    host.dataset.rgsEventGuard = 'true';
-    runtime.hostGuards.set(host, { guard });
-}
-
 function cleanupEventGuards() {
-    for (const [row, value] of runtime.rowGuards) {
-        for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'drop']) {
-            row.removeEventListener(eventName, value.guard, true);
+    for (const draggableState of runtime.rowGuards.values()) {
+        for (const { node, value } of draggableState) {
+            if (value === null) node.removeAttribute('draggable');
+            else node.setAttribute('draggable', value);
         }
-        if (value.draggableState?.row === null || value.draggableState?.row === undefined) row.removeAttribute('draggable');
-        else row.setAttribute('draggable', value.draggableState.row);
-        for (const child of value.draggableState?.children || []) {
-            if (!child.node.isConnected) continue;
-            if (child.value === null || child.value === undefined) child.node.removeAttribute('draggable');
-            else child.node.setAttribute('draggable', child.value);
-        }
-        delete row.dataset.rgsDragGuard;
-    }
-    for (const [host, value] of runtime.hostGuards) {
-        for (const eventName of ['mousedown', 'pointerdown', 'touchstart', 'dragstart', 'dragover', 'drop']) {
-            host.removeEventListener(eventName, value.guard, true);
-        }
-        delete host.dataset.rgsEventGuard;
     }
     runtime.rowGuards.clear();
-    runtime.hostGuards.clear();
 }
 
-function renderSection(category, heading, state) {
-    const sectionRoot = findSectionRoot(category, heading);
+function updateFoldButton(button, collapsed, collapsedLabel, expandedLabel) {
+    button.textContent = collapsed ? collapsedLabel : expandedLabel;
+    button.setAttribute('aria-expanded', String(!collapsed));
+}
+
+function renderSection(category, heading, sectionRoot, state) {
     const rows = discoverRows(sectionRoot, heading);
     if (!rows.length) return null;
 
@@ -616,7 +569,6 @@ function renderSection(category, heading, state) {
         host.dataset.category = category;
         sectionRoot.appendChild(host);
     }
-    protectManagedHost(host);
     installDocumentDragGuard();
 
     const groups = state.groups[category] || [];
@@ -662,11 +614,14 @@ function renderSection(category, heading, state) {
         header.appendChild(title);
 
         if (group.id) {
-            header.appendChild(createButton(group.collapsed ? '▸' : '▾', '折叠或展开文件夹', () => {
+            const fold = createButton('', '折叠或展开文件夹', () => {
                 group.collapsed = !group.collapsed;
+                wrapper.classList.toggle('rgs-group-collapsed', group.collapsed);
+                updateFoldButton(fold, group.collapsed, '▸', '▾');
                 writeState(state);
-                scheduleRefresh();
-            }));
+            });
+            updateFoldButton(fold, group.collapsed, '▸', '▾');
+            header.appendChild(fold);
             const groupRows = entries.map(([, row]) => row);
             header.appendChild(createSwitch(allEnabled(groupRows), '一键切换此文件夹中的正则', enabled => {
                 groupRows.forEach(row => setEnabled(row, enabled));
@@ -710,20 +665,25 @@ function renderSection(category, heading, state) {
     return { category, heading, sectionRoot, host };
 }
 
-function ensureSectionControls(category, heading, state) {
+function ensureSectionControls(category, heading, sectionRoot, state) {
     const parent = heading.parentElement || heading;
-    let controls = parent.querySelector(':scope > .rgs-controls');
+    let controls = parent.querySelector(`:scope > .rgs-controls[data-category="${category}"]`);
     if (!controls) {
         controls = document.createElement('div');
         controls.className = 'rgs-controls';
+        controls.dataset.category = category;
         heading.insertAdjacentElement('afterend', controls);
     }
     controls.replaceChildren();
-    controls.appendChild(createButton(state.collapsed[category] ? '展开' : '折叠', '折叠或展开此类正则', () => {
-        state.collapsed[category] = !state.collapsed[category];
+    const fold = createButton('', '折叠或展开此类正则', () => {
+        const collapsed = !state.collapsed[category];
+        state.collapsed[category] = collapsed;
+        sectionRoot.classList.toggle('rgs-section-hidden', collapsed);
+        updateFoldButton(fold, collapsed, '展开', '折叠');
         writeState(state);
-        scheduleRefresh();
-    }));
+    });
+    updateFoldButton(fold, state.collapsed[category], '展开', '折叠');
+    controls.appendChild(fold);
     controls.appendChild(createButton('新建文件夹', '在此类正则下创建文件夹', () => {
         const name = prompt('请输入文件夹名称');
         if (!name?.trim()) return;
@@ -767,8 +727,9 @@ function refresh() {
         for (const category of CATEGORIES) {
             const heading = findHeading(category);
             if (!heading) continue;
-            ensureSectionControls(category, heading, state);
-            const section = renderSection(category, heading, state);
+            const sectionRoot = findSectionRoot(category, heading);
+            ensureSectionControls(category, heading, sectionRoot, state);
+            const section = renderSection(category, heading, sectionRoot, state);
             if (section) found.set(category, section);
         }
         runtime.sections = found;
